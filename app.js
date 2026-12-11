@@ -1,88 +1,55 @@
-
-"use strict";
+'use strict';
 
 /* =========================================
-   OXIDE PREDICTIONS — MAIN APPLICATION
-   ========================================= */
+   OXIDE PREDICTIONS — FRONTEND APPLICATION
+   Works with the existing server.js API
+========================================= */
 
 const $ = (id) => document.getElementById(id);
 
 let fixtures = [];
 let selectedFixture = null;
-let selectedSport = "football";
-let teamFormData = null;
-
-const API = {
-  health: "/api/health",
-  matches: "/api/matches",
-  teamForm: "/api/team-form",
-  analyse: "/api/analyze",
-  importSlip: "/api/import-slip"
-};
+let selectedSport = 'football';
 
 /* ---------- GENERAL HELPERS ---------- */
 
 function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (char) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#039;"
-  })[char]);
+  return String(value ?? '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#039;'
+  })[character]);
 }
 
 function showToast(message) {
-  const toast = $("toast");
-  if (!toast) return;
+  const toast = $('toast');
 
-  toast.textContent = message;
-  toast.classList.add("show");
-
-  setTimeout(() => {
-    toast.classList.remove("show");
-  }, 3500);
-}
-
-function setText(id, value) {
-  const element = $(id);
-  if (element) element.textContent = value;
-}
-
-function formatDate(dateValue) {
-  if (!dateValue) return "Date unavailable";
-
-  const date = new Date(dateValue);
-
-  if (Number.isNaN(date.getTime())) {
-    return "Date unavailable";
+  if (!toast) {
+    console.log(message);
+    return;
   }
 
-  return date.toLocaleString("en-UG", {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit"
-  });
+  toast.textContent = message;
+  toast.classList.add('show');
+
+  clearTimeout(showToast.timer);
+  showToast.timer = setTimeout(() => {
+    toast.classList.remove('show');
+  }, 3500);
 }
 
 async function apiRequest(url, options = {}) {
   const response = await fetch(url, {
     ...options,
     headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {})
+      ...(options.headers || {}),
+      ...(options.body ? { 'Content-Type': 'application/json' } : {})
     }
   });
 
-  let data = {};
-
-  try {
-    data = await response.json();
-  } catch {
-    throw new Error("The server returned an invalid response.");
-  }
+  const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
     throw new Error(
@@ -93,673 +60,605 @@ async function apiRequest(url, options = {}) {
   return data;
 }
 
-/* ---------- API CONNECTION STATUS ---------- */
+function setText(id, value) {
+  const element = $(id);
+  if (element) element.textContent = value;
+}
+
+function safeImageUrl(url) {
+  if (typeof url !== 'string') return '';
+  return /^https:\/\/[^"'<> ]+$/i.test(url) ? url : '';
+}
+
+function formatDate(dateValue) {
+  if (!dateValue) return 'Date unavailable';
+
+  const date = new Date(dateValue);
+
+  if (Number.isNaN(date.getTime())) return 'Date unavailable';
+
+  return date.toLocaleString([], {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+
+function formatPercent(value) {
+  const number = Number(value);
+
+  if (!Number.isFinite(number)) return '—';
+
+  const percentage = number <= 1 ? number * 100 : number;
+  return `${Math.round(percentage)}%`;
+}
+
+function clamp(value, minimum, maximum) {
+  return Math.min(maximum, Math.max(minimum, value));
+}
+
+/* ---------- API STATUS ---------- */
 
 async function checkApiHealth() {
   try {
-    const data = await apiRequest(API.health);
+    const data = await apiRequest('/api/health');
 
-    setText("dataStatus", data.fixturesConfigured ? "CONNECTED" : "NOT CONNECTED");
-
-    setText(
-      "dataDetail",
-      data.fixturesConfigured
-        ? "Football data provider connected successfully."
-        : "Football data API token has not been detected."
+    setText('dataStatus', data.fixturesConfigured
+      ? 'FOOTBALL DATA CONNECTED'
+      : 'FOOTBALL DATA NOT CONFIGURED'
     );
 
-    return true;
+    setText('dataDetail', data.fixturesConfigured
+      ? 'Fixture service is available.'
+      : 'The football data API token is not configured on the server.'
+    );
   } catch (error) {
-    setText("dataStatus", "CONNECTION ERROR");
-    setText("dataDetail", error.message);
-    return false;
+    setText('dataStatus', 'API CONNECTION ISSUE');
+    setText('dataDetail', error.message);
   }
 }
 
-/* ---------- FIXTURE DISPLAY ---------- */
+/* ---------- FIXTURES ---------- */
+
+async function loadFixtures() {
+  const list = $('fixturesList');
+
+  if (list) {
+    list.innerHTML = '<p class="muted">Loading football fixtures...</p>';
+  }
+
+  try {
+    const data = await apiRequest('/api/matches');
+    fixtures = Array.isArray(data.matches) ? data.matches : [];
+
+    renderFixtures();
+    showToast(`${fixtures.length} fixtures loaded.`);
+  } catch (error) {
+    fixtures = [];
+
+    if (list) {
+      list.innerHTML = `
+        <p class="muted">
+          Fixtures could not be loaded: ${escapeHtml(error.message)}
+        </p>
+      `;
+    }
+
+    setText('fixtureCount', '0 fixtures');
+    showToast('Unable to load fixtures.');
+  }
+}
 
 function renderFixtures() {
-  const target = $("fixturesList");
-  if (!target) return;
+  const list = $('fixturesList');
 
-  if (!fixtures.length) {
-    target.innerHTML = `
-      <div class="empty-state">
-        No fixtures are currently available.
-        Please refresh later.
-      </div>
+  setText('fixtureCount', `${fixtures.length} fixtures`);
+
+  if (!list) return;
+
+  if (fixtures.length === 0) {
+    list.innerHTML = `
+      <p class="muted">
+        No fixtures are currently available. Try refreshing later.
+      </p>
     `;
-    setText("fixtureCount", "0");
     return;
   }
 
-  setText("fixtureCount", String(fixtures.length));
-
-  target.innerHTML = fixtures.map((match, index) => {
-    const home = match.homeTeam || "Home team";
-    const away = match.awayTeam || "Away team";
-
-    const homeCrest = match.homeCrest
-      ? `<img src="${escapeHtml(match.homeCrest)}"
-          alt=""
-          class="team-crest"
-          onerror="this.style.display='none'">`
-      : "";
-
-    const awayCrest = match.awayCrest
-      ? `<img src="${escapeHtml(match.awayCrest)}"
-          alt=""
-          class="team-crest"
-          onerror="this.style.display='none'">`
-      : "";
-
-    const score = match.score &&
-      match.score.fullTime &&
-      match.score.fullTime.home !== null &&
-      match.score.fullTime.away !== null
-        ? `${match.score.fullTime.home} - ${match.score.fullTime.away}`
-        : "";
-
-    const status = match.status === "IN_PLAY"
-      ? "LIVE"
-      : match.status === "FINISHED"
-        ? "FINISHED"
-        : "UPCOMING";
+  list.innerHTML = fixtures.map((match, index) => {
+    const home = escapeHtml(match.homeTeam || 'Home team');
+    const away = escapeHtml(match.awayTeam || 'Away team');
+    const competition = escapeHtml(match.competition || 'Football');
+    const date = escapeHtml(formatDate(match.utcDate));
+    const homeCrest = safeImageUrl(match.homeCrest);
+    const awayCrest = safeImageUrl(match.awayCrest);
+    const status = escapeHtml(match.status || 'SCHEDULED');
 
     return `
-      <article class="fixture-card" data-fixture-index="${index}">
-
+      <article class="fixture-card">
         <div class="fixture-meta">
-          <span>${escapeHtml(match.competition || "Football")}</span>
-          <span>${escapeHtml(status)}</span>
+          <span>${competition}</span>
+          <span>${date}</span>
         </div>
 
         <div class="fixture-teams">
           <div class="fixture-team">
-            ${homeCrest}
-            <strong>${escapeHtml(home)}</strong>
+            ${homeCrest
+              ? `<img src="${homeCrest}" alt="" class="team-crest">`
+              : ''}
+            <strong>${home}</strong>
           </div>
 
-          <div class="fixture-score">
-            ${score || "VS"}
-          </div>
+          <span class="fixture-versus">VS</span>
 
           <div class="fixture-team">
-            ${awayCrest}
-            <strong>${escapeHtml(away)}</strong>
+            ${awayCrest
+              ? `<img src="${awayCrest}" alt="" class="team-crest">`
+              : ''}
+            <strong>${away}</strong>
           </div>
         </div>
 
-        <div class="fixture-time">
-          ${escapeHtml(formatDate(match.utcDate))}
+        <div class="fixture-meta">
+          <span>${status}</span>
         </div>
 
         <button
           type="button"
-          class="outline-btn oxide-select-match"
+          class="select-fixture-btn"
           data-fixture-index="${index}">
-          SELECT & ANALYSE THIS MATCH
+          SELECT &amp; ANALYSE THIS MATCH
         </button>
-
       </article>
     `;
-  }).join("");
+  }).join('');
 }
-
-/* ---------- LOAD FOOTBALL FIXTURES ---------- */
-
-async function loadFixtures() {
-  const target = $("fixturesList");
-
-  if (target) {
-    target.innerHTML = `
-      <div class="empty-state">Loading football fixtures...</div>
-    `;
-  }
-
-  try {
-    const data = await apiRequest(API.matches);
-
-    fixtures = Array.isArray(data.matches) ? data.matches : [];
-
-    renderFixtures();
-
-    setText("dataStatus", "CONNECTED");
-    setText(
-      "dataDetail",
-      `${fixtures.length} football fixtures loaded successfully.`
-    );
-
-  } catch (error) {
-    fixtures = [];
-    renderFixtures();
-
-    setText("dataStatus", "FIXTURE ERROR");
-    setText("dataDetail", error.message);
-
-    showToast(error.message);
-  }
-}
-
-/* ---------- SELECT A MATCH ---------- */
 
 function selectMatch(index) {
   const match = fixtures[index];
 
   if (!match) {
-    showToast("That match could not be selected.");
+    showToast('That fixture could not be selected.');
     return;
   }
 
   selectedFixture = match;
-  teamFormData = null;
 
-  const homeInput = $("homeTeam");
-  const awayInput = $("awayTeam");
+  if ($('homeTeam')) $('homeTeam').value = match.homeTeam || '';
+  if ($('awayTeam')) $('awayTeam').value = match.awayTeam || '';
 
-  if (homeInput) homeInput.value = match.homeTeam || "";
-  if (awayInput) awayInput.value = match.awayTeam || "";
-
-  const homeGoals = $("homeGoals");
-  const awayGoals = $("awayGoals");
-
-  if (homeGoals) homeGoals.value = "";
-  if (awayGoals) awayGoals.value = "";
-
-  const result = $("analysisResult");
-
-  if (result) {
-    result.innerHTML = `
-      <div class="notice">
-        <strong>Match selected:</strong>
-        ${escapeHtml(match.homeTeam)} vs ${escapeHtml(match.awayTeam)}
-        <p>Press ANALYSE MATCH below to continue.</p>
-      </div>
-    `;
-  }
-
-  const calculator = $("calculator");
+  const calculator = $('calculator');
 
   if (calculator) {
     calculator.scrollIntoView({
-      behavior: "smooth",
-      block: "start"
+      behavior: 'smooth',
+      block: 'start'
     });
   }
 
-  showToast("Match selected. You can now analyse it.");
+  showToast(`${match.homeTeam} vs ${match.awayTeam} selected.`);
 }
 
 /* ---------- TEAM FORM ---------- */
 
 async function loadTeamForm(match) {
-  if (!match || !match.homeTeamId || !match.awayTeamId) {
-    throw new Error(
-      "Team IDs are missing for this fixture. Team-form analysis is unavailable."
-    );
+  if (!match.homeTeamId || !match.awayTeamId) {
+    throw new Error('Team IDs are missing for this fixture.');
   }
 
-  const params = new URLSearchParams({
-    homeTeamId: String(match.homeTeamId),
-    awayTeamId: String(match.awayTeamId)
+  const query = new URLSearchParams({
+    homeTeamId: match.homeTeamId,
+    awayTeamId: match.awayTeamId
   });
 
-  return await apiRequest(`${API.teamForm}?${params.toString()}`);
+  return apiRequest(`/api/team-form?${query.toString()}`);
 }
 
-function averageGoals(summary, key) {
-  const value = Number(summary && summary[key]);
+function calculateGoalEstimates(form) {
+  const home = form.home?.summary;
+  const away = form.away?.summary;
 
-  return Number.isFinite(value) ? value : 0;
-}
+  if (!home || !away) {
+    throw new Error('Recent team statistics are unavailable.');
+  }
 
-function clamp(value, minimum, maximum) {
-  return Math.max(minimum, Math.min(maximum, value));
+  const homeScored = Number(home.averageScored);
+  const homeConceded = Number(home.averageConceded);
+  const awayScored = Number(away.averageScored);
+  const awayConceded = Number(away.averageConceded);
+
+  const values = [
+    homeScored,
+    homeConceded,
+    awayScored,
+    awayConceded
+  ];
+
+  if (!values.every(Number.isFinite)) {
+    throw new Error('The team statistics are incomplete.');
+  }
+
+  return {
+    homeGoals: clamp(((homeScored + awayConceded) / 2) * 1.05, 0.1, 4),
+    awayGoals: clamp(((awayScored + homeConceded) / 2) * 0.95, 0.1, 4)
+  };
 }
 
 /* ---------- ANALYSIS DISPLAY ---------- */
 
-function probabilityCard(label, value) {
-  return `
-    <div class="prob">
-      <span>${escapeHtml(label)}</span>
-      <strong>${escapeHtml(value)}%</strong>
-    </div>
-  `;
-}
-
-function renderTeamSummary(name, summary) {
-  if (!summary) return "";
+function renderTeamSummary(teamName, summary) {
+  if (!summary) return '';
 
   return `
-    <div class="selection">
-      <strong>${escapeHtml(name)}</strong>
+    <div class="team-summary">
+      <h4>${escapeHtml(teamName)}</h4>
       <p>
-        Played: ${Number(summary.played || 0)}
-        | Wins: ${Number(summary.wins || 0)}
-        | Draws: ${Number(summary.draws || 0)}
-        | Losses: ${Number(summary.losses || 0)}
+        Played: ${escapeHtml(summary.played ?? '—')} |
+        Wins: ${escapeHtml(summary.wins ?? '—')} |
+        Draws: ${escapeHtml(summary.draws ?? '—')} |
+        Losses: ${escapeHtml(summary.losses ?? '—')}
       </p>
       <p>
-        Goals scored: ${Number(summary.goalsScored || 0)}
-        | Goals conceded: ${Number(summary.goalsConceded || 0)}
+        Goals scored: ${escapeHtml(summary.goalsScored ?? '—')} |
+        Goals conceded: ${escapeHtml(summary.goalsConceded ?? '—')}
       </p>
       <p>
-        Average scored: ${Number(summary.averageScored || 0).toFixed(2)}
-        | Average conceded: ${Number(summary.averageConceded || 0).toFixed(2)}
+        Average scored: ${escapeHtml(summary.averageScored ?? '—')} |
+        Average conceded: ${escapeHtml(summary.averageConceded ?? '—')}
       </p>
     </div>
   `;
 }
 
-function renderRecentMatches(name, matches) {
-  if (!Array.isArray(matches) || !matches.length) {
-    return `<p class="small muted">${escapeHtml(name)}: recent results unavailable.</p>`;
-  }
+function renderRecentMatches(teamName, matches) {
+  if (!Array.isArray(matches) || matches.length === 0) return '';
 
   return `
-    <div class="selection">
-      <strong>${escapeHtml(name)} — Recent results</strong>
-      ${matches.slice(0, 5).map((match) => `
-        <p>
-          <strong>${escapeHtml(match.result || "-")}</strong>
-          ${escapeHtml(match.opponent || "Unknown opponent")}
-          (${Number(match.scored || 0)}-${Number(match.conceded || 0)})
-        </p>
-      `).join("")}
+    <div class="recent-team-form">
+      <h4>${escapeHtml(teamName)} — Recent matches</h4>
+      <ul>
+        ${matches.slice(0, 5).map((match) => `
+          <li>
+            <strong>${escapeHtml(match.result || '')}</strong>
+            ${escapeHtml(match.opponent || 'Opponent')}
+            (${escapeHtml(match.scored ?? '—')}–${escapeHtml(match.conceded ?? '—')})
+          </li>
+        `).join('')}
+      </ul>
     </div>
   `;
 }
 
-function renderAnalysis(data, match, formData) {
-  const target = $("analysisResult");
+function renderAnalysis(data, form = null, homeName = '', awayName = '') {
+  const target = $('analysisResult');
+
   if (!target) return;
 
   const probabilities = data.probabilities || {};
-  const goals = data.expectedGoals || {};
+  const expected = data.expectedGoals || {};
 
-  const home = match.homeTeam || "Home";
-  const away = match.awayTeam || "Away";
+  const markets = [
+    ['Home win', probabilities.homeWin],
+    ['Draw', probabilities.draw],
+    ['Away win', probabilities.awayWin],
+    ['Over 1.5 goals', probabilities.over15],
+    ['Over 2.5 goals', probabilities.over25],
+    ['Over 3.5 goals', probabilities.over35],
+    ['Under 2.5 goals', probabilities.under25],
+    ['Both teams to score — Yes', probabilities.bttsYes],
+    ['Both teams to score — No', probabilities.bttsNo]
+  ];
 
-  target.innerHTML = `
-    <div class="analysis-result">
+  let html = `
+    <div class="analysis-output">
+      <h3>${escapeHtml(homeName)} vs ${escapeHtml(awayName)}</h3>
 
-      <h3>${escapeHtml(home)} vs ${escapeHtml(away)}</h3>
-
-      <p class="small muted">
-        OXIDE match probability analysis
-      </p>
-
-      <h4>Expected goals estimate</h4>
-
-      <div class="prob-grid">
-        <div class="prob">
-          <span>${escapeHtml(home)}</span>
-          <strong>${Number(goals.home || 0).toFixed(2)}</strong>
-        </div>
-        <div class="prob">
-          <span>${escapeHtml(away)}</span>
-          <strong>${Number(goals.away || 0).toFixed(2)}</strong>
-        </div>
-        <div class="prob">
-          <span>Total goals</span>
-          <strong>${Number(goals.total || 0).toFixed(2)}</strong>
-        </div>
+      <div class="expected-goals">
+        <p>Expected goals</p>
+        <strong>
+          ${escapeHtml(expected.home ?? '—')}
+          –
+          ${escapeHtml(expected.away ?? '—')}
+        </strong>
+        <p>Total: ${escapeHtml(expected.total ?? '—')}</p>
       </div>
 
-      <h4>Match outcome probabilities</h4>
-
-      <div class="prob-grid">
-        ${probabilityCard("Home win", probabilities.homeWin)}
-        ${probabilityCard("Draw", probabilities.draw)}
-        ${probabilityCard("Away win", probabilities.awayWin)}
+      <h4>Model probabilities</h4>
+      <div class="probability-list">
+        ${markets.map(([label, value]) => `
+          <div class="probability-row">
+            <span>${escapeHtml(label)}</span>
+            <strong>${formatPercent(value)}</strong>
+          </div>
+        `).join('')}
       </div>
-
-      <h4>Goals market probabilities</h4>
-
-      <div class="prob-grid">
-        ${probabilityCard("Over 1.5", probabilities.over15)}
-        ${probabilityCard("Over 2.5", probabilities.over25)}
-        ${probabilityCard("Over 3.5", probabilities.over35)}
-        ${probabilityCard("Under 2.5", probabilities.under25)}
-        ${probabilityCard("BTTS Yes", probabilities.bttsYes)}
-        ${probabilityCard("BTTS No", probabilities.bttsNo)}
-      </div>
-
-      ${formData ? `
-        <h4>Team form — Last 10 matches available</h4>
-
-        ${renderTeamSummary(home, formData.home.summary)}
-        ${renderTeamSummary(away, formData.away.summary)}
-
-        ${renderRecentMatches(home, formData.home.matches)}
-        ${renderRecentMatches(away, formData.away.matches)}
-      ` : ""}
-
-      <div class="notice">
-        <strong>Important:</strong>
-        These percentages are model estimates, not guarantees.
-        They are not verified betting odds or promises of returns.
-        ${escapeHtml(data.note || "")}
-      </div>
-
-      <p class="small muted">
-        Data basis: ${escapeHtml(data.dataBasis || "Model estimates")}
-      </p>
-
-    </div>
   `;
-}
 
-/* ---------- RUN MATCH ANALYSIS ---------- */
-
-async function analyseMatch() {
-  const homeInput = $("homeTeam");
-  const awayInput = $("awayTeam");
-
-  const homeTeam = homeInput ? homeInput.value.trim() : "";
-  const awayTeam = awayInput ? awayInput.value.trim() : "";
-
-  if (!homeTeam || !awayTeam) {
-    showToast("Please select a fixture or enter both team names.");
-    return;
-  }
-
-  const button = $("analyseBtn");
-
-  if (button) {
-    button.disabled = true;
-    button.textContent = "ANALYSING...";
-  }
-
-  const target = $("analysisResult");
-
-  if (target) {
-    target.innerHTML = `
-      <div class="empty-state">
-        OXIDE is analysing the match. Please wait...
-      </div>
+  if (form) {
+    html += `
+      <h3>Recent team form</h3>
+      ${renderTeamSummary(homeName, form.home?.summary)}
+      ${renderTeamSummary(awayName, form.away?.summary)}
+      ${renderRecentMatches(homeName, form.home?.matches)}
+      ${renderRecentMatches(awayName, form.away?.matches)}
     `;
   }
 
+  html += `
+      <p class="analysis-disclaimer">
+        ${escapeHtml(data.note || 'These are statistical estimates, not guaranteed outcomes.')}
+      </p>
+      <p class="analysis-disclaimer">
+        Probabilities are model estimates. Check team news, line-ups and market odds
+        before making any betting decision. Never stake money you cannot afford to lose.
+      </p>
+    </div>
+  `;
+
+  target.innerHTML = html;
+}
+
+/* ---------- RUN ANALYSIS ---------- */
+
+async function analyseMatch() {
+  const homeName = $('homeTeam')?.value.trim() || '';
+  const awayName = $('awayTeam')?.value.trim() || '';
+
+  if (!homeName || !awayName) {
+    showToast('Enter or select both teams first.');
+    return;
+  }
+
+  const button = $('analyseBtn');
+
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'ANALYSING...';
+  }
+
+  const target = $('analysisResult');
+
+  if (target) {
+    target.innerHTML = '<p class="muted">Preparing match analysis...</p>';
+  }
+
   try {
-    let homeGoalsValue;
-    let awayGoalsValue;
+    let homeGoals;
+    let awayGoals;
+    let form = null;
 
-    if (
+    const isSelectedFixture =
       selectedFixture &&
-      selectedFixture.homeTeam === homeTeam &&
-      selectedFixture.awayTeam === awayTeam
-    ) {
-      const formData = await loadTeamForm(selectedFixture);
-      teamFormData = formData;
+      selectedFixture.homeTeam === homeName &&
+      selectedFixture.awayTeam === awayName;
 
-      const homeSummary = formData.home.summary || {};
-      const awaySummary = formData.away.summary || {};
-
-      const homeScored = averageGoals(homeSummary, "averageScored");
-      const homeConceded = averageGoals(homeSummary, "averageConceded");
-      const awayScored = averageGoals(awaySummary, "averageScored");
-      const awayConceded = averageGoals(awaySummary, "averageConceded");
-
-      homeGoalsValue = clamp(
-        ((homeScored + awayConceded) / 2) * 1.05,
-        0.1,
-        4
-      );
-
-      awayGoalsValue = clamp(
-        ((awayScored + homeConceded) / 2) * 0.95,
-        0.1,
-        4
-      );
-
-    } else {
-      const homeGoalsInput = $("homeGoals");
-      const awayGoalsInput = $("awayGoals");
-
-      homeGoalsValue = Number(homeGoalsInput && homeGoalsInput.value);
-      awayGoalsValue = Number(awayGoalsInput && awayGoalsInput.value);
-
-      if (
-        !Number.isFinite(homeGoalsValue) ||
-        !Number.isFinite(awayGoalsValue) ||
-        homeGoalsValue <= 0 ||
-        awayGoalsValue <= 0
-      ) {
-        throw new Error(
-          "For manual analysis, enter expected goals for both teams."
-        );
+    if (isSelectedFixture) {
+      if (!selectedFixture.homeTeamId || !selectedFixture.awayTeamId) {
+        throw new Error('This fixture has no team IDs for form analysis.');
       }
 
-      teamFormData = null;
+      if (target) {
+        target.innerHTML = '<p class="muted">Checking recent team form...</p>';
+      }
 
-      selectedFixture = {
-        homeTeam,
-        awayTeam
-      };
+      form = await loadTeamForm(selectedFixture);
+
+      const estimates = calculateGoalEstimates(form);
+      homeGoals = estimates.homeGoals;
+      awayGoals = estimates.awayGoals;
+    } else {
+      homeGoals = Number($('homeGoals')?.value);
+      awayGoals = Number($('awayGoals')?.value);
+
+      if (
+        !Number.isFinite(homeGoals) ||
+        !Number.isFinite(awayGoals) ||
+        homeGoals <= 0 ||
+        awayGoals <= 0
+      ) {
+        throw new Error('Enter valid goal estimates greater than zero.');
+      }
+
+      selectedFixture = null;
     }
 
-    const result = await apiRequest(API.analyse, {
-      method: "POST",
+    const result = await apiRequest('/api/analyze', {
+      method: 'POST',
       body: JSON.stringify({
-        homeTeam,
-        awayTeam,
-        homeGoals: homeGoalsValue,
-        awayGoals: awayGoalsValue
+        homeTeam: homeName,
+        awayTeam: awayName,
+        homeGoals,
+        awayGoals
       })
     });
 
-    renderAnalysis(result, selectedFixture, teamFormData);
-
+    renderAnalysis(result, form, homeName, awayName);
+    showToast('Match analysis completed.');
   } catch (error) {
     if (target) {
       target.innerHTML = `
-        <div class="notice">
-          <strong>Analysis could not be completed.</strong>
-          <p>${escapeHtml(error.message)}</p>
-        </div>
+        <p class="muted">
+          Analysis could not be completed: ${escapeHtml(error.message)}
+        </p>
       `;
     }
 
     showToast(error.message);
-
   } finally {
     if (button) {
       button.disabled = false;
-      button.textContent = "ANALYSE MATCH";
+      button.textContent = 'ANALYSE MATCH';
     }
   }
 }
 
-/* ---------- BETTING SLIP IMPORT ---------- */
+/* ---------- BETTING SLIP REVIEW ---------- */
 
 async function importSlip() {
-  const slipInput = $("slipText");
-  const codeInput = $("bookingCode");
-  const resultTarget = $("importResult");
-
-  const slipText = slipInput ? slipInput.value.trim() : "";
-  const bookingCode = codeInput ? codeInput.value.trim() : "";
+  const slipText = $('slipText')?.value.trim() || '';
+  const bookingCode = $('bookingCode')?.value.trim() || '';
+  const target = $('importResult');
 
   if (!slipText && !bookingCode) {
-    showToast("Paste your selections or enter a booking code.");
+    showToast('Paste your selections or enter a booking code.');
     return;
   }
 
-  const button = $("importBtn");
-
-  if (button) {
-    button.disabled = true;
-    button.textContent = "CHECKING...";
+  if (target) {
+    target.innerHTML = '<p class="muted">Reviewing your selections...</p>';
   }
 
+  const button = $('importBtn');
+  if (button) button.disabled = true;
+
   try {
-    const data = await apiRequest(API.importSlip, {
-      method: "POST",
+    const data = await apiRequest('/api/import-slip', {
+      method: 'POST',
       body: JSON.stringify({
         text: slipText,
         bookingCode
       })
     });
 
-    if (resultTarget) {
-      const selections = Array.isArray(data.selections)
-        ? data.selections
-        : [];
+    const selections = Array.isArray(data.selections)
+      ? data.selections
+      : [];
 
-      resultTarget.innerHTML = `
-        <div class="notice">
-          <strong>Slip text processed</strong>
-          <p>
-            ${selections.length} selection(s) identified.
+    if (target) {
+      target.innerHTML = `
+        <div class="slip-review">
+          <h3>Slip review</h3>
+          <p>${selections.length} selection(s) received.</p>
+          ${selections.map((selection, index) => `
+            <div class="slip-selection">
+              <strong>Selection ${index + 1}</strong>
+              <p>${escapeHtml(selection.originalText || 'Selection details unavailable')}</p>
+              ${selection.needsReview
+                ? '<p class="muted">This selection needs manual review.</p>'
+                : ''}
+            </div>
+          `).join('')}
+          <p class="analysis-disclaimer">
+            ${escapeHtml(data.note || 'Selections are not verified against the bookmaker.')}
           </p>
-          <p>
-            Booking code verified:
-            <strong>NO</strong>
-          </p>
-          <p>
-            OXIDE can read pasted selections, but this does not verify
-            the booking code with BetPawa.
+          <p class="analysis-disclaimer">
+            OXIDE has not verified this booking code with BetPawa.
           </p>
         </div>
-
-        ${selections.map((selection, index) => `
-          <div class="selection">
-            <strong>Selection ${index + 1}</strong>
-            <p>${escapeHtml(selection.originalText || "Selection")}</p>
-            ${selection.needsReview
-              ? `<p class="small muted">Please review this selection manually.</p>`
-              : ""}
-          </div>
-        `).join("")}
       `;
     }
 
-    showToast("Slip text processed. Please review the selections.");
-
+    setText('codeInfo', 'Booking codes are not verified directly.');
+    showToast('Slip review completed.');
   } catch (error) {
-    if (resultTarget) {
-      resultTarget.innerHTML = `
-        <div class="notice">
-          ${escapeHtml(error.message)}
-        </div>
+    if (target) {
+      target.innerHTML = `
+        <p class="muted">
+          Slip review failed: ${escapeHtml(error.message)}
+        </p>
       `;
     }
 
     showToast(error.message);
-
   } finally {
-    if (button) {
-      button.disabled = false;
-      button.textContent = "IMPORT SELECTIONS";
-    }
+    if (button) button.disabled = false;
   }
 }
 
 /* ---------- SPORTS TILES ---------- */
 
+const sportConfig = {
+  football: {
+    eyebrow: 'FOOTBALL INTELLIGENCE',
+    title: 'Football fixtures and analysis'
+  },
+  basketball: {
+    eyebrow: 'BASKETBALL',
+    title: 'Basketball data provider not connected yet'
+  },
+  cricket: {
+    eyebrow: 'CRICKET',
+    title: 'Cricket data provider not connected yet'
+  },
+  tennis: {
+    eyebrow: 'TENNIS',
+    title: 'Tennis data provider not connected yet'
+  },
+  rugby: {
+    eyebrow: 'RUGBY',
+    title: 'Rugby data provider not connected yet'
+  }
+};
+
 function selectSport(sport) {
-  selectedSport = sport;
+  selectedSport = sportConfig[sport] ? sport : 'football';
 
-  const titles = {
-    football: {
-      eyebrow: "FOOTBALL INTELLIGENCE",
-      title: "Football fixtures and analysis"
-    },
-    basketball: {
-      eyebrow: "BASKETBALL",
-      title: "Basketball data coming soon"
-    },
-    cricket: {
-      eyebrow: "CRICKET",
-      title: "Cricket data coming soon"
-    },
-    tennis: {
-      eyebrow: "TENNIS",
-      title: "Tennis data coming soon"
-    },
-    rugby: {
-      eyebrow: "RUGBY",
-      title: "Rugby data coming soon"
-    }
-  };
+  document.querySelectorAll('.sport-tile').forEach((tile) => {
+    tile.classList.toggle(
+      'active',
+      tile.dataset.sport === selectedSport
+    );
+  });
 
-  const selected = titles[sport] || titles.football;
+  const config = sportConfig[selectedSport];
 
-  setText("sportEyebrow", selected.eyebrow);
-  setText("sportTitle", selected.title);
+  setText('sportEyebrow', config.eyebrow);
+  setText('sportTitle', config.title);
 
-  if (sport === "football") {
+  const list = $('fixturesList');
+
+  if (selectedSport === 'football') {
     loadFixtures();
-  } else {
-    const target = $("fixturesList");
+  } else if (list) {
+    list.innerHTML = `
+      <p class="muted">
+        ${escapeHtml(config.title)}.
+        Football data is currently the only connected sports data source.
+      </p>
+    `;
 
-    if (target) {
-      target.innerHTML = `
-        <div class="empty-state">
-          ${escapeHtml(selected.title)}.
-          This sport has not yet been connected to a data provider.
-        </div>
-      `;
-    }
-
-    setText("fixtureCount", "0");
+    setText('fixtureCount', 'Not connected');
   }
 }
 
 /* ---------- EVENT LISTENERS ---------- */
 
 function initialiseApp() {
-  setText("year", new Date().getFullYear());
+  setText('year', new Date().getFullYear());
 
-  const fixturesTarget = $("fixturesList");
+  if ($('refreshBtn')) {
+    $('refreshBtn').addEventListener('click', () => {
+      checkApiHealth();
+      if (selectedSport === 'football') loadFixtures();
+    });
+  }
 
-  if (fixturesTarget) {
-    fixturesTarget.addEventListener("click", (event) => {
-      const button = event.target.closest(".oxide-select-match");
+  if ($('loadFixtures')) {
+    $('loadFixtures').addEventListener('click', loadFixtures);
+  }
 
+  if ($('analyseBtn')) {
+    $('analyseBtn').addEventListener('click', analyseMatch);
+  }
+
+  if ($('importBtn')) {
+    $('importBtn').addEventListener('click', importSlip);
+  }
+
+  if ($('fixturesList')) {
+    $('fixturesList').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-fixture-index]');
       if (!button) return;
 
-      const index = Number(button.dataset.fixtureIndex);
-
-      if (Number.isInteger(index)) {
-        selectMatch(index);
-      }
+      selectMatch(Number(button.dataset.fixtureIndex));
     });
   }
 
-  const analyseButton = $("analyseBtn");
-
-  if (analyseButton) {
-    analyseButton.addEventListener("click", analyseMatch);
-  }
-
-  const importButton = $("importBtn");
-
-  if (importButton) {
-    importButton.addEventListener("click", importSlip);
-  }
-
-  const refreshButton = $("refreshBtn");
-
-  if (refreshButton) {
-    refreshButton.addEventListener("click", async () => {
-      await checkApiHealth();
-      await loadFixtures();
-      showToast("Fixtures refreshed.");
-    });
-  }
-
-  const loadButton = $("loadFixtures");
-
-  if (loadButton) {
-    loadButton.addEventListener("click", loadFixtures);
-  }
-
-  document.querySelectorAll(".sport-tile").forEach((tile) => {
-    tile.addEventListener("click", () => {
-      selectSport(tile.dataset.sport || "football");
+  document.querySelectorAll('.sport-tile').forEach((tile) => {
+    tile.addEventListener('click', () => {
+      selectSport(tile.dataset.sport);
     });
   });
 
@@ -768,14 +667,12 @@ function initialiseApp() {
 
   // Refresh football fixtures every 15 minutes.
   setInterval(() => {
-    if (selectedSport === "football") {
-      loadFixtures();
-    }
+    if (selectedSport === 'football') loadFixtures();
   }, 15 * 60 * 1000);
 }
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", initialiseApp);
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initialiseApp);
 } else {
   initialiseApp();
 }
