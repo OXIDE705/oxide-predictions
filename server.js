@@ -1,375 +1,554 @@
 
-const express = require("express");
-const helmet = require("helmet");
-const path = require("path");
+const $ = id => document.getElementById(id);
 
-const app = express();
-const PORT = process.env.PORT || 3000;
-const API_BASE = "https://api.football-data.org/v4";
+const toast = message => {
+  const el = $("toast");
+  el.textContent = message;
+  el.style.display = "block";
+  clearTimeout(window.oxideToastTimer);
+  window.oxideToastTimer = setTimeout(() => {
+    el.style.display = "none";
+  }, 3500);
+};
 
-app.use(helmet({ contentSecurityPolicy: false }));
-app.use(express.json({ limit: "1mb" }));
-app.use(express.static(__dirname));
+$("year").textContent = new Date().getFullYear();
 
-const formCache = new Map();
-const CACHE_DURATION = 15 * 60 * 1000;
+let activeSport = "football";
+let selectedHomeTeamId = null;
+let selectedAwayTeamId = null;
 
-app.get("/api/health", (_req, res) => {
-  res.json({
-    ok: true,
-    service: "OXIDE Predictions API",
-    fixturesConfigured: Boolean(process.env.FOOTBALL_DATA_TOKEN),
-    teamFormEndpoint: true,
-    analysisEngine: true
+const sportConfig = {
+  football: {
+    eyebrow: "FOOTBALL SCHEDULE",
+    title: "FOOTBALL FIXTURES",
+    connected: true
+  },
+  basketball: {
+    eyebrow: "BASKETBALL SCHEDULE",
+    title: "NBA / BASKETBALL GAMES",
+    connected: false
+  },
+  cricket: {
+    eyebrow: "CRICKET SCHEDULE",
+    title: "CRICKET MATCHES",
+    connected: false
+  },
+  tennis: {
+    eyebrow: "TENNIS SCHEDULE",
+    title: "TENNIS MATCHES",
+    connected: false
+  },
+  rugby: {
+    eyebrow: "RUGBY SCHEDULE",
+    title: "RUGBY FIXTURES",
+    connected: false
+  }
+};
+
+// CONNECTION STATUS
+async function checkHealth() {
+  try {
+    const response = await fetch("/api/health");
+    const data = await response.json();
+
+    $("dataStatus").textContent =
+      data.fixturesConfigured ? "CONNECTED" : "API READY";
+
+    $("dataDetail").textContent =
+      data.fixturesConfigured
+        ? "Football data token detected"
+        : "Add provider token to enable live fixtures";
+
+  } catch {
+    $("dataStatus").textContent = "OFFLINE";
+    $("dataDetail").textContent =
+      "Could not reach the application server";
+  }
+}
+
+// LOAD FOOTBALL FIXTURES
+async function loadFixtures() {
+  if (activeSport !== "football") return;
+
+  const list = $("fixturesList");
+  list.innerHTML =
+    '<div class="empty-state">Loading fixtures…</div>';
+
+  try {
+    const response = await fetch("/api/matches");
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        data.detail || data.error || "Fixture request failed"
+      );
+    }
+
+    const matches = data.matches || [];
+
+    $("fixtureCount").textContent = matches.length;
+
+    if (!matches.length) {
+      list.innerHTML =
+        '<div class="empty-state">No fixtures were returned for this date range.</div>';
+      return;
+    }
+
+    list.innerHTML = matches.map(match => {
+      const date = new Date(match.utcDate);
+
+      const dateLabel = date.toLocaleString([], {
+        dateStyle: "medium",
+        timeStyle: "short"
+      });
+
+      const canAnalyse =
+        match.homeTeamId && match.awayTeamId;
+
+      return `
+        <article class="fixture-card">
+          <div>
+            <div class="fixture-teams">
+              ${escapeHtml(match.homeTeam)}
+              <span style="color:#ffd500">vs</span>
+              ${escapeHtml(match.awayTeam)}
+            </div>
+
+            <div class="fixture-meta">
+              ${escapeHtml(match.competition)}
+              · ${escapeHtml(match.status)}
+            </div>
+
+            ${
+              canAnalyse
+                ? `<button
+                    class="outline-btn analyse-fixture"
+                    style="margin-top:10px"
+                    data-home="${Number(match.homeTeamId)}"
+                    data-away="${Number(match.awayTeamId)}"
+                    data-home-name="${escapeHtml(match.homeTeam)}"
+                    data-away-name="${escapeHtml(match.awayTeam)}"
+                  >ANALYSE THIS MATCH ↗</button>`
+                : '<div class="fixture-meta">Team analysis unavailable for this fixture.</div>'
+            }
+          </div>
+
+          <div class="fixture-time">${escapeHtml(dateLabel)}</div>
+        </article>
+      `;
+    }).join("");
+
+  } catch (error) {
+    $("fixtureCount").textContent = "—";
+
+    list.innerHTML = `
+      <div class="empty-state">
+        ${escapeHtml(error.message)}
+      </div>
+    `;
+  }
+}
+
+// SELECT FIXTURE AND LOAD TEAM IDs
+$("fixturesList").addEventListener("click", event => {
+  const button = event.target.closest(".analyse-fixture");
+
+  if (!button) return;
+
+  selectedHomeTeamId = Number(button.dataset.home);
+  selectedAwayTeamId = Number(button.dataset.away);
+
+  $("homeTeam").value = button.dataset.homeName;
+  $("awayTeam").value = button.dataset.awayName;
+
+  $("analysisResult").innerHTML = `
+    <div class="empty-state">
+      Fixture selected. Run OXIDE analysis to retrieve team form.
+    </div>
+  `;
+
+  $("calculator").scrollIntoView({
+    behavior: "smooth"
   });
 });
 
-// Shared football-data.org request helper
-async function footballRequest(url) {
-  const token = process.env.FOOTBALL_DATA_TOKEN;
+// CLEAR FIXTURE IDs IF USER CHANGES TEAM NAMES
+$("homeTeam").addEventListener("input", () => {
+  selectedHomeTeamId = null;
+});
 
-  if (!token) {
-    throw new Error("FOOTBALL_DATA_TOKEN is not configured.");
+$("awayTeam").addEventListener("input", () => {
+  selectedAwayTeamId = null;
+});
+
+// SLIP IMPORTER
+$("importBtn").addEventListener("click", async () => {
+  const text = $("slipText").value.trim();
+  const code = $("bookingCode").value.trim();
+  const result = $("importResult");
+
+  if (!text) {
+    result.textContent = code
+      ? "A booking code has been entered, but this version does not yet have a verified BetPawa connection. Paste the selections from the slip to import them."
+      : "Paste your slip selections first.";
+    return;
   }
 
-  const response = await fetch(url, {
-    headers: { "X-Auth-Token": token },
-    signal: AbortSignal.timeout(15000)
-  });
+  result.textContent = "Importing supplied text…";
 
-  const data = await response.json().catch(() => ({}));
+  try {
+    const response = await fetch("/api/import-slip", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ text })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Import failed");
+    }
+
+    result.innerHTML =
+      `<p>${escapeHtml(data.message)}</p>` +
+      data.selections.map((item, index) => `
+        <div class="selection">
+          <strong>LEG ${index + 1}</strong><br>
+          ${escapeHtml(item.originalText)}
+          ${
+            item.needsReview
+              ? '<br><span>Needs review: use “Team A vs Team B” format.</span>'
+              : ""
+          }
+        </div>
+      `).join("");
+
+  } catch (error) {
+    result.textContent = error.message;
+  }
+});
+
+$("codeInfo").addEventListener("click", () => {
+  toast(
+    "Booking-code verification is not connected yet. We will only enable it through a supported, verifiable source."
+  );
+});
+
+// LOAD TEAM FORM
+async function loadTeamForm(homeId, awayId) {
+  const response = await fetch(
+    `/api/team-form?homeTeamId=${encodeURIComponent(homeId)}&awayTeamId=${encodeURIComponent(awayId)}`
+  );
+
+  const data = await response.json();
 
   if (!response.ok) {
-    const error = new Error(
-      data.message || data.error || "Football data provider request failed."
+    throw new Error(
+      data.detail || data.error || "Recent team form is unavailable."
     );
-    error.status = response.status;
-    throw error;
   }
 
   return data;
 }
 
-// LIVE FIXTURES
-app.get("/api/matches", async (req, res) => {
-  try {
-    const today = new Date();
-    const from = req.query.dateFrom || today.toISOString().slice(0, 10);
+// FORMATTING HELPERS
+function formSummary(team, name) {
+  const summary = team.summary;
 
-    const maxDate = new Date(`${from}T00:00:00Z`);
-    maxDate.setUTCDate(maxDate.getUTCDate() + 10);
+  return `
+    <div class="selection">
+      <strong>${escapeHtml(name)}</strong>
 
-    const requestedTo = req.query.dateTo ||
-      maxDate.toISOString().slice(0, 10);
+      <p class="fixture-meta">
+        Matches available: ${summary.played}
+      </p>
 
-    const requestedDate = new Date(`${requestedTo}T00:00:00Z`);
-    const to = requestedDate > maxDate
-      ? maxDate.toISOString().slice(0, 10)
-      : requestedTo;
+      <p>
+        W: ${summary.wins}
+        &nbsp; D: ${summary.draws}
+        &nbsp; L: ${summary.losses}
+      </p>
 
-    const url = new URL(`${API_BASE}/matches`);
-    url.searchParams.set("dateFrom", from);
-    url.searchParams.set("dateTo", to);
+      <p>
+        Goals scored: ${summary.goalsScored}
+        <br>
+        Goals conceded: ${summary.goalsConceded}
+      </p>
 
-    const data = await footballRequest(url);
-
-    const matches = (data.matches || []).map(match => ({
-      id: match.id,
-      competition: match.competition?.name || "Competition",
-      utcDate: match.utcDate,
-      status: match.status,
-      homeTeam: match.homeTeam?.name || "Home team",
-      awayTeam: match.awayTeam?.name || "Away team",
-      homeTeamId: match.homeTeam?.id || null,
-      awayTeamId: match.awayTeam?.id || null,
-      homeCrest: match.homeTeam?.crest || "",
-      awayCrest: match.awayTeam?.crest || "",
-      score: match.score?.fullTime || null
-    }));
-
-    res.set("Cache-Control", "public, max-age=300");
-    res.json({ matches });
-
-  } catch (error) {
-    console.error("Fixture request failed:", error);
-
-    res.status(error.status || 500).json({
-      error: "Unable to load fixtures.",
-      detail: error.message
-    });
-  }
-});
-
-// TEAM FORM: LAST 10 COMPLETED MATCHES
-async function getTeamForm(teamId) {
-  const cacheKey = String(teamId);
-  const cached = formCache.get(cacheKey);
-
-  if (cached && Date.now() - cached.time < CACHE_DURATION) {
-    return cached.data;
-  }
-
-  const url = new URL(`${API_BASE}/teams/${teamId}/matches`);
-  url.searchParams.set("status", "FINISHED");
-  url.searchParams.set("limit", "10");
-
-  const data = await footballRequest(url);
-
-  const matches = (data.matches || [])
-    .filter(match =>
-      match.status === "FINISHED" &&
-      match.score?.fullTime?.home !== null &&
-      match.score?.fullTime?.away !== null &&
-      match.score?.fullTime?.home !== undefined &&
-      match.score?.fullTime?.away !== undefined
-    )
-    .sort((a, b) =>
-      new Date(b.utcDate) - new Date(a.utcDate)
-    )
-    .slice(0, 10)
-    .map(match => {
-      const isHome = match.homeTeam?.id === Number(teamId);
-      const scored = isHome
-        ? match.score.fullTime.home
-        : match.score.fullTime.away;
-      const conceded = isHome
-        ? match.score.fullTime.away
-        : match.score.fullTime.home;
-
-      return {
-        date: match.utcDate,
-        competition: match.competition?.name || "Competition",
-        opponent: isHome
-          ? match.awayTeam?.name
-          : match.homeTeam?.name,
-        venue: isHome ? "HOME" : "AWAY",
-        scored,
-        conceded,
-        result: scored > conceded ? "W" :
-          scored === conceded ? "D" : "L"
-      };
-    });
-
-  const summary = {
-    played: matches.length,
-    wins: matches.filter(m => m.result === "W").length,
-    draws: matches.filter(m => m.result === "D").length,
-    losses: matches.filter(m => m.result === "L").length,
-    goalsScored: matches.reduce((sum, m) => sum + m.scored, 0),
-    goalsConceded: matches.reduce((sum, m) => sum + m.conceded, 0)
-  };
-
-  summary.averageScored = summary.played
-    ? round(summary.goalsScored / summary.played)
-    : null;
-
-  summary.averageConceded = summary.played
-    ? round(summary.goalsConceded / summary.played)
-    : null;
-
-  const result = { matches, summary };
-
-  formCache.set(cacheKey, {
-    time: Date.now(),
-    data: result
-  });
-
-  return result;
+      <p>
+        Average scored: ${summary.averageScored ?? "Unavailable"}
+        <br>
+        Average conceded: ${summary.averageConceded ?? "Unavailable"}
+      </p>
+    </div>
+  `;
 }
 
-app.get("/api/team-form", async (req, res) => {
-  const homeId = Number(req.query.homeTeamId);
-  const awayId = Number(req.query.awayTeamId);
-
-  if (
-    !Number.isInteger(homeId) || homeId <= 0 ||
-    !Number.isInteger(awayId) || awayId <= 0 ||
-    homeId === awayId
-  ) {
-    return res.status(400).json({
-      error: "Provide two different, valid team IDs."
-    });
+function recentResults(team) {
+  if (!team.matches || !team.matches.length) {
+    return "No completed matches available.";
   }
 
-  try {
-    const [home, away] = await Promise.all([
-      getTeamForm(homeId),
-      getTeamForm(awayId)
-    ]);
+  return team.matches.slice(0, 5).map(match => `
+    <div class="fixture-meta">
+      <strong>${escapeHtml(match.result)}</strong>
+      · ${escapeHtml(match.opponent || "Opponent")}
+      (${match.scored}-${match.conceded})
+      · ${escapeHtml(match.venue)}
+    </div>
+  `).join("");
+}
 
-    res.set("Cache-Control", "public, max-age=300");
+function marketCard(label, value) {
+  return `
+    <div class="prob">
+      <span>${label}</span>
+      <strong>${value}%</strong>
+    </div>
+  `;
+}
 
-    res.json({
-      home,
-      away,
-      source: "football-data.org",
-      matchesPerTeam: 10,
-      note: "Based on available completed matches. Some competitions may not be covered by your API plan."
-    });
+// MATCH ANALYSIS
+$("analyseBtn").addEventListener("click", async () => {
+  const result = $("analysisResult");
 
-  } catch (error) {
-    console.error("Team form request failed:", error);
-
-    res.status(error.status || 500).json({
-      error: "Recent team form is unavailable.",
-      detail: error.message
-    });
-  }
-});
-
-// SLIP TEXT IMPORTER
-app.post("/api/import-slip", (req, res) => {
-  const text = String(req.body?.text || "").trim();
-
-  if (!text) {
-    return res.status(400).json({
-      error: "Paste the selections or slip text first."
-    });
-  }
-
-  if (text.length > 12000) {
-    return res.status(400).json({
-      error: "Slip text is too long."
-    });
-  }
-
-  const lines = text.split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(Boolean);
-
-  const selections = lines.map(line => {
-    const parts = line.split(/\s+(?:vs?\.?|v)\s+/i);
-
-    return {
-      originalText: line,
-      homeTeam: parts.length > 1 ? parts[0].trim() : null,
-      awayTeam: parts.length > 1
-        ? parts.slice(1).join(" vs ").trim()
-        : null,
-      needsReview: parts.length < 2
-    };
-  });
-
-  res.json({
-    source: "user-pasted-text",
-    verifiedWithBetPawa: false,
-    message: "Selections extracted from your supplied text. Confirm each match and market before analysis.",
-    selections
-  });
-});
-
-// POISSON MATCH ANALYSIS
-app.post("/api/analyze", (req, res) => {
-  const {
-    homeTeam,
-    awayTeam,
-    homeGoals = 1.35,
-    awayGoals = 1.1
-  } = req.body || {};
+  const homeTeam = $("homeTeam").value.trim();
+  const awayTeam = $("awayTeam").value.trim();
 
   if (!homeTeam || !awayTeam) {
-    return res.status(400).json({
-      error: "Enter both team names."
-    });
+    result.textContent = "Enter both team names or select a fixture.";
+    return;
   }
 
-  const hg = clamp(Number(homeGoals), 0.1, 4);
-  const ag = clamp(Number(awayGoals), 0.1, 4);
+  result.innerHTML = `
+    <div class="empty-state">
+      Loading match information and calculating estimates…
+    </div>
+  `;
 
-  const probabilities = calculateMarkets(hg, ag);
+  try {
+    let homeGoals;
+    let awayGoals;
+    let formHtml = "";
+    let dataBasis = "Manual goal estimates";
 
-  res.json({
-    homeTeam,
-    awayTeam,
+    // SELECTED FIXTURE: USE AVAILABLE TEAM FORM
+    if (selectedHomeTeamId && selectedAwayTeamId) {
+      const form = await loadTeamForm(
+        selectedHomeTeamId,
+        selectedAwayTeamId
+      );
 
-    expectedGoals: {
-      home: round(hg),
-      away: round(ag),
-      total: round(hg + ag)
-    },
+      const home = form.home.summary;
+      const away = form.away.summary;
 
-    probabilities: {
-      homeWin: round(probabilities.homeWin * 100),
-      draw: round(probabilities.draw * 100),
-      awayWin: round(probabilities.awayWin * 100),
-      over15: round(probabilities.over15 * 100),
-      over25: round(probabilities.over25 * 100),
-      over35: round(probabilities.over35 * 100),
-      under25: round(probabilities.under25 * 100),
-      bttsYes: round(probabilities.bttsYes * 100),
-      bttsNo: round(probabilities.bttsNo * 100)
-    },
+      if (
+        home.played < 1 ||
+        away.played < 1 ||
+        home.averageScored === null ||
+        home.averageConceded === null ||
+        away.averageScored === null ||
+        away.averageConceded === null
+      ) {
+        throw new Error(
+          "There is not enough completed-match data for both teams. Try another fixture or use manual goal estimates."
+        );
+      }
 
-    dataBasis: "Manually supplied expected-goal estimates",
+      // OXIDE FORM-BASED STARTING ESTIMATES.
+      // These are simple averages, not independently validated xG.
+      homeGoals =
+        ((home.averageScored + away.averageConceded) / 2) * 1.05;
 
-    note: "These are mathematical model estimates, not guaranteed outcomes or bookmaker odds. Confidence is not independently established by manually supplied goal estimates."
+      awayGoals =
+        ((away.averageScored + home.averageConceded) / 2) * 0.95;
+
+      homeGoals = Math.max(0.1, Math.min(4, homeGoals));
+      awayGoals = Math.max(0.1, Math.min(4, awayGoals));
+
+      $("homeGoals").value = homeGoals.toFixed(2);
+      $("awayGoals").value = awayGoals.toFixed(2);
+
+      dataBasis =
+        "Available last-10-match scoring and conceding averages";
+
+      formHtml = `
+        <h3>RECENT TEAM FORM</h3>
+
+        ${formSummary(form.home, homeTeam)}
+        ${recentResults(form.home)}
+
+        ${formSummary(form.away, awayTeam)}
+        ${recentResults(form.away)}
+
+        <p class="fixture-meta">
+          Source: ${escapeHtml(form.source)}.
+          ${escapeHtml(form.note)}
+        </p>
+      `;
+
+    } else {
+      // MANUAL ANALYSIS
+      homeGoals = Number($("homeGoals").value);
+      awayGoals = Number($("awayGoals").value);
+
+      if (
+        !Number.isFinite(homeGoals) ||
+        !Number.isFinite(awayGoals) ||
+        homeGoals <= 0 ||
+        awayGoals <= 0
+      ) {
+        throw new Error("Enter valid expected-goal estimates.");
+      }
+    }
+
+    // REQUEST PROBABILITY CALCULATIONS
+    const response = await fetch("/api/analyze", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        homeTeam,
+        awayTeam,
+        homeGoals,
+        awayGoals
+      })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Analysis failed");
+    }
+
+    const p = data.probabilities;
+
+    result.innerHTML = `
+      <h3>
+        ${escapeHtml(data.homeTeam)}
+        vs
+        ${escapeHtml(data.awayTeam)}
+      </h3>
+
+      <p class="fixture-meta">
+        DATA BASIS: ${escapeHtml(dataBasis)}
+      </p>
+
+      <div class="selection">
+        <strong>EXPECTED GOALS</strong>
+        <p>
+          Home: ${data.expectedGoals.home}
+          <br>
+          Away: ${data.expectedGoals.away}
+          <br>
+          Total: ${data.expectedGoals.total}
+        </p>
+      </div>
+
+      <h3>1X2 PROBABILITIES</h3>
+      <div class="prob-grid">
+        ${marketCard("HOME WIN", p.homeWin)}
+        ${marketCard("DRAW", p.draw)}
+        ${marketCard("AWAY WIN", p.awayWin)}
+      </div>
+
+      <h3>GOALS MARKETS</h3>
+      <div class="prob-grid">
+        ${marketCard("OVER 1.5", p.over15)}
+        ${marketCard("OVER 2.5", p.over25)}
+        ${marketCard("OVER 3.5", p.over35)}
+        ${marketCard("UNDER 2.5", p.under25)}
+      </div>
+
+      <h3>BOTH TEAMS TO SCORE</h3>
+      <div class="prob-grid">
+        ${marketCard("BTTS YES", p.bttsYes)}
+        ${marketCard("BTTS NO", p.bttsNo)}
+      </div>
+
+      ${formHtml}
+
+      <div class="notice">
+        <strong>IMPORTANT MODEL LIMITATION</strong>
+        <p>
+          ${escapeHtml(data.note)}
+          These percentages are model estimates, not bookmaker odds,
+          guaranteed outcomes or proof that a selection is low risk.
+          The form-based goal estimates use a simple average-based
+          heuristic and are not independently validated predictions.
+        </p>
+      </div>
+    `;
+
+  } catch (error) {
+    result.innerHTML = `
+      <div class="empty-state">
+        ${escapeHtml(error.message)}
+      </div>
+    `;
+  }
+});
+
+// REFRESH BUTTONS
+$("loadFixtures").addEventListener("click", loadFixtures);
+
+$("refreshBtn").addEventListener("click", async () => {
+  await checkHealth();
+  await loadFixtures();
+  toast("OXIDE data check completed.");
+});
+
+// HTML SAFETY
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  }[char]));
+}
+
+// SPORT SELECTION
+function selectSport(sport) {
+  activeSport = sport;
+
+  document.querySelectorAll(".sport-tile").forEach(tile => {
+    const selected = tile.dataset.sport === sport;
+
+    tile.classList.toggle("selected", selected);
+    tile.setAttribute("aria-selected", String(selected));
+  });
+
+  const config = sportConfig[sport];
+
+  $("sportEyebrow").textContent = config.eyebrow;
+  $("sportTitle").textContent = config.title;
+
+  if (config.connected) {
+    loadFixtures();
+  } else {
+    $("fixtureCount").textContent = "—";
+
+    $("fixturesList").innerHTML = `
+      <div class="empty-state">
+        ${config.title} will appear in this dedicated section once
+        its sports data provider is connected. The ${sport.toUpperCase()}
+        section is kept separate from football fixtures.
+      </div>
+    `;
+  }
+}
+
+document.querySelectorAll(".sport-tile").forEach(tile => {
+  tile.addEventListener("click", () => {
+    selectSport(tile.dataset.sport);
   });
 });
 
-// POISSON CALCULATIONS
-function poisson(lambda, k) {
-  let factorial = 1;
-
-  for (let i = 2; i <= k; i++) {
-    factorial *= i;
-  }
-
-  return Math.exp(-lambda) * Math.pow(lambda, k) / factorial;
-}
-
-function calculateMarkets(home, away) {
-  let homeWin = 0;
-  let draw = 0;
-  let awayWin = 0;
-  let over15 = 0;
-  let over25 = 0;
-  let over35 = 0;
-  let bttsYes = 0;
-
-  for (let h = 0; h <= 10; h++) {
-    for (let a = 0; a <= 10; a++) {
-      const probability = poisson(home, h) * poisson(away, a);
-      const totalGoals = h + a;
-
-      if (h > a) homeWin += probability;
-      else if (h === a) draw += probability;
-      else awayWin += probability;
-
-      if (totalGoals >= 2) over15 += probability;
-      if (totalGoals >= 3) over25 += probability;
-      if (totalGoals >= 4) over35 += probability;
-      if (h > 0 && a > 0) bttsYes += probability;
-    }
-  }
-
-  return {
-    homeWin,
-    draw,
-    awayWin,
-    over15,
-    over25,
-    over35,
-    under25: 1 - over25,
-    bttsYes,
-    bttsNo: 1 - bttsYes
-  };
-}
-
-function clamp(value, min, max) {
-  return Number.isFinite(value)
-    ? Math.min(max, Math.max(min, value))
-    : min;
-}
-
-function round(value) {
-  return Math.round(value * 10) / 10;
-}
-
-// WEBSITE
-app.get("*", (_req, res) => {
-  res.sendFile(path.join(__dirname, "index.html"));
-});
-
-app.listen(PORT, () => {
-  console.log(`OXIDE Predictions running on port ${PORT}`);
-});
+// INITIAL LOAD
+checkHealth();
+loadFixtures();
